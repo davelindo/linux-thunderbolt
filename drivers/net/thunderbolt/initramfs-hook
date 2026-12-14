@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0
+set -e
+case "${1:-}" in
+    prereqs) exit 0 ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+# MODULES=most scans the in-tree driver directories and misses updates/dkms.
+# Include the selected driver without changing when it loads.
+if modinfo -k "$version" -n thunderbolt_net >/dev/null 2>&1; then
+    manual_add_modules thunderbolt_net
+fi
