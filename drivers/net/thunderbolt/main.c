@@ -11,8 +11,10 @@
 
 #include <linux/atomic.h>
 #include <linux/ethtool.h>
+#include <linux/hex.h>
 #include <linux/highmem.h>
 #include <linux/if_vlan.h>
+#include <linux/inet.h>
 #include <linux/jhash.h>
 #include <linux/module.h>
 #include <linux/etherdevice.h>
@@ -23,6 +25,7 @@
 #include <linux/workqueue.h>
 
 #include <net/ip6_checksum.h>
+#include <net/ip.h>
 #include <net/page_pool/helpers.h>
 
 #include "trace.h"
@@ -219,6 +222,53 @@ static struct tb_property_dir *tbnet_dir;
 static bool tbnet_e2e = true;
 module_param_named(e2e, tbnet_e2e, bool, 0444);
 MODULE_PARM_DESC(e2e, "USB4NET full end-to-end flow control (default: true)");
+
+/* A single tuple applies to the whole module. It cannot be changed live. */
+static char *direct_src;
+module_param(direct_src, charp, 0444);
+MODULE_PARM_DESC(direct_src, "Local IPv4 address for direct TCP batching");
+static char *direct_dst;
+module_param(direct_dst, charp, 0444);
+MODULE_PARM_DESC(direct_dst, "Terminating peer IPv4 address for direct TCP batching");
+static char *direct_mac;
+module_param(direct_mac, charp, 0444);
+MODULE_PARM_DESC(direct_mac, "Terminating peer Ethernet address for direct TCP batching");
+
+static struct {
+	__be32 src;
+	__be32 dst;
+	u8 mac[ETH_ALEN];
+} tbnet_peer __ro_after_init;
+
+static bool __init tbnet_direct_address(const char *str, __be32 *addr)
+{
+	const char *end;
+
+	return str && in4_pton(str, -1, (u8 *)addr, '\0', &end) && !*end &&
+	       !ipv4_is_zeronet(*addr) && !ipv4_is_loopback(*addr) &&
+	       !ipv4_is_multicast(*addr) && !ipv4_is_lbcast(*addr);
+}
+
+static int __init tbnet_direct_configure(const char *local, const char *peer,
+					 const char *ether)
+{
+	__be32 src, dst;
+	u8 mac[ETH_ALEN] __aligned(2);
+
+	if (!local && !peer && !ether)
+		return 0;
+
+	if (!tbnet_direct_address(local, &src) ||
+	    !tbnet_direct_address(peer, &dst) || src == dst ||
+	    !ether || strlen(ether) != 3 * ETH_ALEN - 1 ||
+	    !mac_pton(ether, mac) || !is_valid_ether_addr(mac))
+		return -EINVAL;
+
+	tbnet_peer.src = src;
+	tbnet_peer.dst = dst;
+	ether_addr_copy(tbnet_peer.mac, mac);
+	return 0;
+}
 
 static void tbnet_fill_header(struct thunderbolt_ip_header *hdr, u64 route,
 	u8 sequence, const uuid_t *initiator_uuid, const uuid_t *target_uuid,
@@ -1130,6 +1180,49 @@ static void *tbnet_kmap_frag(struct sk_buff *skb, unsigned int frag_num,
 	return kmap_local_page(skb_frag_page(frag)) + skb_frag_off(frag);
 }
 
+/* ThunderboltIP sends a GSO packet as one IP datagram and does not convey
+ * the original MSS. Only opt in for an explicitly configured endpoint.
+ * Never rely on an Ethernet bridge to infer the downstream path MTU.
+ */
+static bool tbnet_direct_tcp(const struct sk_buff *skb)
+{
+	const struct iphdr *iph;
+	const struct tcphdr *th;
+
+	if (!tbnet_peer.src || skb->skb_iif || skb->encapsulation ||
+	    skb_vlan_tag_present(skb) ||
+	    skb->protocol != htons(ETH_P_IP) || skb_has_frag_list(skb) ||
+	    skb->ip_summed != CHECKSUM_PARTIAL ||
+	    skb_shinfo(skb)->gso_type != SKB_GSO_TCPV4 ||
+	    skb->len > TBNET_MAX_MTU ||
+	    skb_network_offset(skb) != ETH_HLEN ||
+	    skb_transport_offset(skb) != ETH_HLEN + sizeof(*iph) ||
+	    skb_headlen(skb) < ETH_HLEN + sizeof(*iph) + sizeof(*th) ||
+	    skb_checksum_start_offset(skb) != skb_transport_offset(skb) ||
+	    skb->csum_offset != offsetof(struct tcphdr, check) ||
+	    !ether_addr_equal_unaligned(skb->data, tbnet_peer.mac))
+		return false;
+
+	iph = ip_hdr(skb);
+	th = tcp_hdr(skb);
+	return iph->version == 4 && iph->ihl == 5 && !ip_is_fragment(iph) &&
+	       iph->protocol == IPPROTO_TCP &&
+	       ntohs(iph->tot_len) == skb->len - ETH_HLEN &&
+	       iph->saddr == tbnet_peer.src && iph->daddr == tbnet_peer.dst &&
+	       th->doff >= 5 && !th->syn && !th->rst && !th->urg &&
+	       skb_headlen(skb) >= skb_transport_offset(skb) + th->doff * 4;
+}
+
+static netdev_features_t tbnet_features_check(struct sk_buff *skb,
+					      struct net_device *dev,
+					      netdev_features_t features)
+{
+	features = vlan_features_check(skb, features);
+	if (skb_is_gso(skb) && !tbnet_direct_tcp(skb))
+		features &= ~NETIF_F_ALL_TSO;
+	return features;
+}
+
 static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 				    struct net_device *dev)
 {
@@ -1149,6 +1242,9 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 	trace_tbnet_tx_skb(skb);
 
 	nframes = DIV_ROUND_UP(data_len, TBNET_MAX_PAYLOAD_SIZE);
+	if (unlikely(nframes > ARRAY_SIZE(frames) ||
+		     (skb_is_gso(skb) && !tbnet_direct_tcp(skb))))
+		goto drop;
 	if (tbnet_available_buffers(&net->tx_ring) < nframes) {
 		netif_stop_queue(net->dev);
 		return NETDEV_TX_BUSY;
@@ -1156,7 +1252,7 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 
 	frames[frame_index] = tbnet_get_tx_buffer(net);
 	if (!frames[frame_index])
-		goto err_drop;
+		goto drop;
 
 	hdr = page_address(frames[frame_index]->page);
 	dest = hdr + 1;
@@ -1202,11 +1298,13 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 		} while (size_left > 0);
 
 		data_len -= TBNET_MAX_PAYLOAD_SIZE;
-		frame_index++;
-
-		frames[frame_index] = tbnet_get_tx_buffer(net);
-		if (!frames[frame_index])
+		frames[frame_index + 1] = tbnet_get_tx_buffer(net);
+		if (!frames[frame_index + 1]) {
+			if (unmap)
+				kunmap_local(src);
 			goto err_drop;
+		}
+		frame_index++;
 
 		hdr = page_address(frames[frame_index]->page);
 		dest = hdr + 1;
@@ -1260,9 +1358,9 @@ static netdev_tx_t tbnet_start_xmit(struct sk_buff *skb,
 	return NETDEV_TX_OK;
 
 err_drop:
-	/* We can re-use the buffers */
-	net->tx_ring.cons -= frame_index;
-
+	/* No descriptor has reached the controller yet. */
+	net->tx_ring.cons -= frame_index + 1;
+drop:
 	dev_kfree_skb_any(skb);
 	net->stats.tx_errors++;
 
@@ -1292,6 +1390,7 @@ static const struct net_device_ops tbnet_netdev_ops = {
 	.ndo_open = tbnet_open,
 	.ndo_stop = tbnet_stop,
 	.ndo_start_xmit = tbnet_start_xmit,
+	.ndo_features_check = tbnet_features_check,
 	.ndo_set_mac_address = eth_mac_addr,
 	.ndo_get_stats64 = tbnet_get_stats64,
 };
@@ -1408,9 +1507,12 @@ static int tbnet_probe(struct tb_service *svc, const struct tb_service_id *id)
 	 * we need to announce support for most of the offloading
 	 * features here.
 	 */
-	dev->hw_features = NETIF_F_SG | NETIF_F_ALL_TSO | NETIF_F_GRO |
+	dev->hw_features = NETIF_F_SG | NETIF_F_GRO |
 			   NETIF_F_IP_CSUM | NETIF_F_IPV6_CSUM;
-	dev->features = dev->hw_features | NETIF_F_HIGHDMA;
+	if (tbnet_peer.src)
+		dev->hw_features |= NETIF_F_TSO;
+	/* Opt in only after the peer and the active driver are verified. */
+	dev->features = (dev->hw_features & ~NETIF_F_TSO) | NETIF_F_HIGHDMA;
 	/* GRO compares hard_header_len bytes starting at the Ethernet header.
 	 * The Thunderbolt header is stripped before the skb reaches GRO.
 	 */
@@ -1508,6 +1610,12 @@ static int __init tbnet_init(void)
 {
 	unsigned int flags;
 	int ret;
+
+	ret = tbnet_direct_configure(direct_src, direct_dst, direct_mac);
+	if (ret) {
+		pr_err("thunderbolt-net: invalid direct_src, direct_dst or direct_mac\n");
+		return ret;
+	}
 
 	tbnet_dir = tb_property_create_dir(&tbnet_dir_uuid);
 	if (!tbnet_dir)
