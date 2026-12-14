@@ -1,0 +1,58 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0
+# Only run as PID 1 inside the diskless test guest.
+set -eu
+test "$$" = 1
+/bin/busybox mount -t proc proc /proc
+/bin/busybox grep -qw tb_gro_smoke /proc/cmdline
+/bin/busybox mount -t sysfs sysfs /sys
+release=$(/bin/busybox uname -r)
+echo "GUEST $release"
+/bin/busybox insmod /thunderbolt.ko
+path=/sys/module/thunderbolt_net
+
+load_candidate() {
+    /bin/busybox insmod /candidate.ko "$@"
+    test "$(/bin/busybox cat "$path/initstate")" = live
+    echo "LOADED candidate $(/bin/busybox cat "$path/srcversion")"
+    /bin/busybox rmmod thunderbolt_net
+    test ! -d "$path"
+}
+
+reject_config() {
+    if /bin/busybox insmod /candidate.ko "$@" 2>/dev/null; then
+        echo "Unexpectedly accepted $*"
+        exit 1
+    fi
+    test ! -d "$path"
+}
+
+src=direct_src=192.0.2.10
+dst=direct_dst=192.0.2.11
+mac=direct_mac=02:00:00:00:00:0b
+load_candidate
+reject_config "$src"
+reject_config "$src" "$dst" direct_mac=01:00:00:00:00:0b
+reject_config "$src" direct_dst=192.0.2.10 "$mac"
+reject_config "$src" direct_dst=192.0.2.11x "$mac"
+reject_config direct_src=127.0.0.1 "$dst" "$mac"
+load_candidate "$src" "$dst" "$mac"
+echo "CONFIG_PASS"
+
+/bin/busybox insmod /gro_check.ko
+/bin/busybox dmesg | /bin/busybox grep GRO_LAYOUT
+/bin/busybox rmmod gro_check
+if ! /bin/busybox insmod /pool_check.ko; then
+    /bin/busybox dmesg | /bin/busybox tail -55
+    /bin/busybox poweroff -f
+    exit 1
+fi
+/bin/busybox rmmod pool_check
+/bin/busybox dmesg | /bin/busybox grep DIRECT_PASS
+/bin/busybox sleep 2
+/bin/busybox dmesg | /bin/busybox grep POOL_PASS
+if /bin/busybox dmesg | /bin/busybox grep -E 'BUG:|WARNING: CPU|page_pool_release_retry|refcount_t:|POOL_FAIL|Oops:'; then
+    exit 1
+fi
+echo "GUEST_PASS $release"
+/bin/busybox poweroff -f
